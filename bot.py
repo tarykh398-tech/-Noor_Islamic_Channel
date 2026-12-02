@@ -11,6 +11,7 @@ import sqlite3
 import logging
 import time
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -25,16 +26,17 @@ import dhikr_cards
 import group_khatma
 import admin_panel
 import admin_panel_extra
+import full_backup
 
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-    ContextTypes, filters
+    ContextTypes, filters, ChatMemberHandler
 )
 
 # ==================== الإعدادات الأساسية ====================
 BOT_TOKEN = "9080205912:AAFtA01c5R1kd2CApj6YafH_ueDr8DsJAgk"
 ADMIN_IDS = [8831078167]  # ضع رقم حسابك في تيليجرام هنا
-CHANNEL_ID = "@hjknkkslmslsmlzmzn"
+CHANNEL_ID = "@Noor_Islamic_Channel"
 
 # ==================== إعدادات عامة ====================
 DB_FILE = "noor_bot.db"                 # نفس قاعدة البيانات القديمة دون حذفها
@@ -128,11 +130,26 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS daily_wird (
             user_id INTEGER PRIMARY KEY, pages INTEGER NOT NULL DEFAULT 2,
             completed_date TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS audio_user_state (
+            user_id INTEGER PRIMARY KEY, reciter_id TEXT, reciter_name TEXT,
+            server TEXT, last_surah INTEGER, updated_at TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS audio_favorites (
+            user_id INTEGER NOT NULL, reciter_id TEXT NOT NULL, reciter_name TEXT NOT NULL,
+            server TEXT NOT NULL, surahs TEXT NOT NULL, PRIMARY KEY(user_id, reciter_id))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS audio_listens (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            reciter_id TEXT, reciter_name TEXT, surah_number INTEGER NOT NULL,
+            listened_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_presence (
+            user_id INTEGER PRIMARY KEY, blocked_at TEXT, status TEXT DEFAULT 'active')""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_dhikr_subscriptions (
+            user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1)""")
         conn.commit()
 
 
 def register_user(user):
     with db_connect() as conn:
+        existed = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
         conn.execute("""INSERT INTO users (user_id, first_name, username, joined_at)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
@@ -140,6 +157,7 @@ def register_user(user):
             (user.id, user.first_name or "", user.username or "", datetime.now().isoformat(timespec="seconds")))
         conn.commit()
     admin_panel.track_user(user)
+    return not bool(existed)
 
 
 def save_city(user_id, city):
@@ -284,7 +302,8 @@ def main_keyboard():
         [InlineKeyboardButton("🏆 لوحة الشرف", callback_data="menu:leaderboard"), InlineKeyboardButton("ℹ️ حول البوت", callback_data="menu:about")],
         [InlineKeyboardButton("🌅 أذكار الصباح والمساء", callback_data="menu:azkar"), InlineKeyboardButton("📅 ورد القرآن اليومي", callback_data="menu:wird")],
         [InlineKeyboardButton("⚙️ إعداداتي", callback_data="menu:settings"), InlineKeyboardButton("📤 مشاركة إنجازي", callback_data="menu:share")],
-        [InlineKeyboardButton("🏅 أكثر المسبّحين", callback_data="menu:tasbeeh_leaders")],
+        [InlineKeyboardButton("🌿 ذكر اليوم التلقائي", callback_data="daily_dhikr_toggle")],
+        [InlineKeyboardButton("🏅 أكثر المسبّحين", callback_data="menu:tasbeeh_leaders"), InlineKeyboardButton("🔗 مشاركة البوت", callback_data="menu:invite")],
         [InlineKeyboardButton("🔔 تذكير الصلاة", callback_data="menu:prayer_reminders"), InlineKeyboardButton("🌿 أسماء الله الحسنى", callback_data="menu:allah_names")],
         [InlineKeyboardButton("📚 قصص الأنبياء", callback_data="menu:prophets"), InlineKeyboardButton("🏆 تحدي الأسبوع", callback_data="menu:weekly_challenge")],
         [InlineKeyboardButton("🤲 الدعاء المستجاب", callback_data="menu:duas"), InlineKeyboardButton("💰 زكاة المال", callback_data="menu:zakat")],
@@ -309,14 +328,27 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     with db_connect() as conn:
         existed = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
-    register_user(user)
-    # إشعار خاص للأدمن عند دخول مستخدم جديد (اختياري من لوحة الإدارة).
-    if not existed and settings.get("notify_new_users", False):
-        for admin_id in ADMIN_IDS:
-            try:
-                await context.bot.send_message(chat_id=admin_id, text=f"🆕 مستخدم جديد دخل نور | NOOR BOT\nالاسم: {user.first_name or 'بدون اسم'}\nUsername: @{user.username or 'بدون username'}\n🆔 ID: {user.id}")
-            except Exception:
-                logger.exception("تعذر إرسال إشعار المستخدم الجديد")
+    is_new = register_user(user)
+    if is_new:
+        try:
+            total = user_count()
+            with db_connect() as conn:
+                conn.execute("INSERT OR IGNORE INTO user_presence(user_id,status) VALUES(?, 'active')", (user.id,))
+                conn.commit()
+            joined = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            text = ("🆕 مستخدم جديد دخل نور | NOOR BOT\n\n"
+                    f"👤 الاسم: {user.full_name or user.first_name or 'بدون اسم'}\n"
+                    f"🔗 اليوزر: @{user.username if user.username else 'لا يوجد'}\n"
+                    f"🆔 ID: {user.id}\n🌐 اللغة: {user.language_code or 'غير محددة'}\n"
+                    f"🕒 وقت الدخول: {joined}\n🔢 ترتيبه: {total}\n👥 الإجمالي: {total}")
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("🚫 حظر", callback_data=f"newuser:block:{user.id}"),
+                                        InlineKeyboardButton("👤 بياناته", callback_data=f"newuser:info:{user.id}")]])
+            for admin_id in ADMIN_IDS:
+                try: await context.bot.send_message(chat_id=admin_id, text=text, reply_markup=kb)
+                except Exception: logger.exception("تعذر إرسال إشعار المستخدم الجديد")
+            if total and total % 50 == 0:
+                await full_backup.send_backup(context.bot, ADMIN_IDS, db_connect, f"💾 نسخة تلقائية بعد تسجيل {total} مستخدم")
+        except Exception: logger.exception("فشل إجراءات تسجيل المستخدم الجديد")
     # روابط الانضمام للختمة الجماعية تُعالج قبل شاشة الترحيب.
     if context.args and context.args[0].startswith("kh_"):
         await group_khatma.join_start(update, context, context.args[0][3:])
@@ -488,7 +520,7 @@ async def fetch_reciters(force=False):
         raise
 
 
-def reciter_page_keyboard(items, page):
+def reciter_page_keyboard(items, page, user_id=None):
     start = page * PAGE_SIZE_RECITERS
     end = min(start + PAGE_SIZE_RECITERS, len(items))
     rows = [[InlineKeyboardButton(item["name"][:60], callback_data=f"reciter:{start+i}")]
@@ -501,6 +533,8 @@ def reciter_page_keyboard(items, page):
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton("🔎 بحث باسم القارئ", callback_data="reciter_search")])
+    rows.append([InlineKeyboardButton("⭐ المفضلة", callback_data="reciter_favorites")])
+    rows.append([InlineKeyboardButton("▶️ آخر سورة سمعتها", callback_data="audio_last")])
     rows.append([InlineKeyboardButton("عرض كل القراء", callback_data="reciter_all")])
     rows.append([back_button()])
     return InlineKeyboardMarkup(rows)
@@ -519,7 +553,8 @@ async def show_reciters(query, context, page=0, items=None, heading="🎧 اخت
 
 
 def audio_surah_keyboard(reciter, page=0):
-    available = reciter["surahs"]
+    # تعرض القائمة 114 سورة كما طلب المستخدم؛ قد يرفض خادم قارئ معين ملفًا غير متاح لديه.
+    available = list(range(1, 115))
     start = page * PAGE_SIZE_AUDIO_SURAHS
     end = min(start + PAGE_SIZE_AUDIO_SURAHS, len(available))
     rows = []
@@ -534,6 +569,7 @@ def audio_surah_keyboard(reciter, page=0):
         nav.append(InlineKeyboardButton("التالي ➡️", callback_data=f"apage:{page+1}"))
     if nav:
         rows.append(nav)
+    rows.append([InlineKeyboardButton("⭐ إضافة/إزالة من المفضلة", callback_data="reciter_fav_toggle")])
     rows.append([back_button("reciters")])
     return InlineKeyboardMarkup(rows)
 
@@ -545,15 +581,15 @@ async def show_reciter_surahs(query, context, index, page=0):
         return
     reciter = items[index]
     context.user_data["selected_reciter"] = reciter
-    pages = max(1, math.ceil(len(reciter["surahs"]) / PAGE_SIZE_AUDIO_SURAHS))
+    pages = max(1, math.ceil(114 / PAGE_SIZE_AUDIO_SURAHS))
     page = max(0, min(page, pages - 1))
-    await edit_screen(query, f"🎧 القارئ: {reciter['name']}\nاختر سورة متاحة ({len(reciter['surahs'])} سورة)\nالصفحة {page+1} من {pages}",
+    await edit_screen(query, f"🎧 القارئ: {reciter['name']}\nاختر سورة من سور القرآن (114 سورة)\nالصفحة {page+1} من {pages}",
                       audio_surah_keyboard(reciter, page))
 
 
 async def send_audio(query, context, surah_number):
     reciter = context.user_data.get("selected_reciter")
-    if not reciter or surah_number not in reciter.get("surahs", []):
+    if not reciter or not (1 <= surah_number <= 114):
         await edit_screen(query, "هذه السورة غير متاحة ضمن مصحف القارئ المختار.", InlineKeyboardMarkup([[back_button("reciters")]]))
         return
     url = f"{reciter['server'].rstrip('/')}/{surah_number:03d}.mp3"
@@ -564,6 +600,14 @@ async def send_audio(query, context, surah_number):
             if response.status_code >= 400:
                 raise ValueError(f"HTTP {response.status_code}")
         await query.message.reply_audio(audio=url, title=f"سورة {SURAH_NAMES[surah_number-1]}", performer=reciter["name"])
+        try:
+            with db_connect() as conn:
+                conn.execute("INSERT INTO audio_user_state(user_id,reciter_id,reciter_name,server,last_surah,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET reciter_id=excluded.reciter_id,reciter_name=excluded.reciter_name,server=excluded.server,last_surah=excluded.last_surah,updated_at=excluded.updated_at",
+                             (query.from_user.id, str(reciter.get('id','')), reciter['name'], reciter['server'], surah_number, datetime.now().isoformat(timespec='seconds')))
+                conn.execute("INSERT INTO audio_listens(user_id,reciter_id,reciter_name,surah_number,listened_at) VALUES(?,?,?,?,?)",
+                             (query.from_user.id, str(reciter.get('id','')), reciter['name'], surah_number, datetime.now().isoformat(timespec='seconds')))
+                conn.commit()
+        except Exception: logger.exception("تعذر حفظ آخر سورة وإحصائيات الاستماع")
         await edit_screen(query, f"✅ جارٍ إرسال سورة {SURAH_NAMES[surah_number-1]} بصوت {reciter['name']}.",
                           InlineKeyboardMarkup([[back_button("audio_surahs")], [back_button("home")]]))
     except Exception as exc:
@@ -691,7 +735,9 @@ def ensure_azkar(user_id,period):
 
 def show_settings_keyboard(user_id):
     settings=get_settings(user_id)
-    return InlineKeyboardMarkup([[InlineKeyboardButton("⏰ تذكير السبحة",callback_data="settings:tasbeeh")],[InlineKeyboardButton("🌅 تذكير الصباح",callback_data="settings:morning")],[InlineKeyboardButton("🌇 تذكير المساء",callback_data="settings:evening")],[InlineKeyboardButton("🔕 إيقاف كل التذكيرات",callback_data="settings:off")],[back_button()]])
+    with db_connect() as conn: row=conn.execute("SELECT enabled FROM daily_dhikr_subscriptions WHERE user_id=?",(user_id,)).fetchone()
+    daily_on = bool(row and row[0])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⏰ تذكير السبحة",callback_data="settings:tasbeeh")],[InlineKeyboardButton("🌅 تذكير الصباح",callback_data="settings:morning")],[InlineKeyboardButton("🌇 تذكير المساء",callback_data="settings:evening")],[InlineKeyboardButton(("🟢 إيقاف ذكر اليوم" if daily_on else "🌿 تفعيل ذكر اليوم"),callback_data="daily_dhikr_toggle")],[InlineKeyboardButton("🔕 إيقاف كل التذكيرات",callback_data="settings:off")],[back_button()]])
 
 def get_settings(user_id):
     with db_connect() as conn:
@@ -901,6 +947,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = query.from_user.id
     admin_panel.track_user(query.from_user)
     settings = admin_panel.load_settings()
+    if await full_backup.handle_callback(query, context, ADMIN_IDS, db_connect): return
+    if data.startswith("newuser:"):
+        if user_id not in ADMIN_IDS: await query.answer("غير مصرح", show_alert=True); return
+        try:
+            _, action, target_s = data.split(":", 2); target = int(target_s)
+            if action == "block":
+                st = admin_panel.load_settings(); blocked = set(int(x) for x in st.get("blocked_users", [])); blocked.add(target); st["blocked_users"] = sorted(blocked); admin_panel.save_settings(st)
+                await query.answer("تم حظر المستخدم")
+                await query.edit_message_reply_markup(reply_markup=None)
+            else:
+                with db_connect() as conn: row = conn.execute("SELECT * FROM users WHERE user_id=?", (target,)).fetchone()
+                await query.answer()
+                await query.message.reply_text("👤 بيانات المستخدم\n" + ("\n".join(f"{k}: {row[k]}" for k in row.keys()) if row else "المستخدم غير موجود"))
+        except Exception: logger.exception("خطأ زر إشعار المستخدم"); await query.answer("تعذر تنفيذ الإجراء", show_alert=True)
+        return
     if user_id in [int(x) for x in settings.get("blocked_users", [])]:
         await query.answer()
         return
@@ -966,6 +1027,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await show_settings(query, user_id)
         elif section == "share":
             await show_share(query, user_id)
+        elif section == "invite":
+            try:
+                me = await context.bot.get_me()
+                link = f"https://t.me/{me.username}" if me.username else ""
+                if link:
+                    await edit_screen(query, f"🔗 شارك بوت نور مع أصدقائك\n\n{link}", InlineKeyboardMarkup([[InlineKeyboardButton("📤 مشاركة رابط البوت", url=f"https://t.me/share/url?url={link}")],[back_button()]]))
+                else: await edit_screen(query, "تعذر الحصول على رابط البوت الآن.", InlineKeyboardMarkup([[back_button()]]))
+            except Exception: logger.exception("تعذر إنشاء رابط المشاركة"); await edit_screen(query, "تعذر إنشاء رابط المشاركة الآن.", InlineKeyboardMarkup([[back_button()]]))
         elif section == "quiz":
             try:
                 await start_quiz(query, context)
@@ -999,7 +1068,43 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await send_surah(query, number)
     elif data == "daily_ayah":
         await daily_ayah(query)
+    elif data == "daily_dhikr_toggle":
+        try:
+            with db_connect() as conn:
+                row=conn.execute("SELECT enabled FROM daily_dhikr_subscriptions WHERE user_id=?",(user_id,)).fetchone()
+                enabled = 0 if row and row[0] else 1
+                conn.execute("INSERT INTO daily_dhikr_subscriptions(user_id,enabled) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled",(user_id,enabled)); conn.commit()
+            await edit_screen(query, "🌿 تم تفعيل إرسال ذكر اليوم يوميًا." if enabled else "🔕 تم إيقاف إرسال ذكر اليوم.", show_settings_keyboard(user_id))
+        except Exception: logger.exception("تعذر تغيير اشتراك ذكر اليوم"); await query.answer("تعذر تحديث الإعداد",show_alert=True)
 
+    elif data == "reciter_favorites":
+        try:
+            with db_connect() as conn: favs = conn.execute("SELECT * FROM audio_favorites WHERE user_id=? ORDER BY reciter_name", (user_id,)).fetchall()
+            items = [{"id":r["reciter_id"],"name":r["reciter_name"],"server":r["server"],"surahs":json.loads(r["surahs"])} for r in favs]
+            context.user_data["reciters_shown"] = items
+            if items: await edit_screen(query, "⭐ القراء المفضلون", reciter_page_keyboard(items, 0, user_id))
+            else: await edit_screen(query, "لا توجد قراء في المفضلة بعد.", InlineKeyboardMarkup([[back_button("reciters")]]))
+        except Exception: logger.exception("تعذر تحميل المفضلة"); await edit_screen(query, "تعذر تحميل المفضلة.", InlineKeyboardMarkup([[back_button("reciters")]]))
+    elif data == "reciter_fav_toggle":
+        rec = context.user_data.get("selected_reciter")
+        if rec:
+            try:
+                with db_connect() as conn:
+                    found = conn.execute("SELECT 1 FROM audio_favorites WHERE user_id=? AND reciter_id=?", (user_id, str(rec.get("id","")))).fetchone()
+                    if found: conn.execute("DELETE FROM audio_favorites WHERE user_id=? AND reciter_id=?", (user_id, str(rec.get("id","")))); note="تمت إزالة القارئ من المفضلة."
+                    else: conn.execute("INSERT OR IGNORE INTO audio_favorites VALUES(?,?,?,?,?)", (user_id, str(rec.get("id","")), rec["name"], rec["server"], json.dumps(rec["surahs"]))); note="⭐ تمت إضافة القارئ للمفضلة."
+                    conn.commit()
+                await query.answer(note, show_alert=True)
+            except Exception: logger.exception("تعذر تعديل المفضلة"); await query.answer("تعذر تحديث المفضلة", show_alert=True)
+    elif data == "audio_last":
+        try:
+            with db_connect() as conn: row = conn.execute("SELECT * FROM audio_user_state WHERE user_id=?", (user_id,)).fetchone()
+            if not row: await edit_screen(query, "لم تستمع إلى سورة من قبل.", InlineKeyboardMarkup([[back_button("reciters")]]))
+            else:
+                rec = {"id":row["reciter_id"],"name":row["reciter_name"],"server":row["server"],"surahs":list(range(1,115))}
+                context.user_data["selected_reciter"] = rec
+                await send_audio(query, context, int(row["last_surah"]))
+        except Exception: logger.exception("تعذر تشغيل آخر سورة"); await edit_screen(query, "تعذر استعادة آخر سورة.", InlineKeyboardMarkup([[back_button("reciters")]]))
     elif data == "reciter_all":
         await show_reciters(query, context, 0, context.user_data.get("reciters_all"))
     elif data.startswith("recpage:"):
@@ -1020,9 +1125,9 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reciter = context.user_data.get("selected_reciter")
         if reciter:
             page = int(data.split(":")[1])
-            pages = max(1, math.ceil(len(reciter["surahs"]) / PAGE_SIZE_AUDIO_SURAHS))
+            pages = max(1, math.ceil(114 / PAGE_SIZE_AUDIO_SURAHS))
             page = max(0, min(page, pages - 1))
-            await edit_screen(query, f"🎧 القارئ: {reciter['name']}\nاختر سورة متاحة\nالصفحة {page+1} من {pages}", audio_surah_keyboard(reciter, page))
+            await edit_screen(query, f"🎧 القارئ: {reciter['name']}\nاختر سورة من سور القرآن (114 سورة)\nالصفحة {page+1} من {pages}", audio_surah_keyboard(reciter, page))
     elif data.startswith("audio:"):
         await send_audio(query, context, int(data.split(":")[1]))
 
@@ -1262,8 +1367,37 @@ async def handle_admin_photo(update, context):
 
 
 async def restore_admin_backup(update, context):
+    if await full_backup.document_handler(update, context, ADMIN_IDS, db_connect): return
     await admin_panel_extra.restore_document(update, context, ADMIN_IDS)
 
+
+
+async def chat_member_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """تسجيل حظر البوت وعودة المستخدم وإبلاغ الإدارة."""
+    try:
+        cm = update.my_chat_member
+        if not cm or cm.chat.type != "private": return
+        uid = cm.chat.id; old = cm.old_chat_member.status; new = cm.new_chat_member.status
+        blocked_now = new in ("kicked", "left") and old not in ("kicked", "left")
+        returned = old in ("kicked", "left") and new in ("member", "restricted")
+        if not (blocked_now or returned): return
+        with db_connect() as conn:
+            row = conn.execute("SELECT first_name,username,joined_at FROM users WHERE user_id=?", (uid,)).fetchone()
+            if blocked_now:
+                conn.execute("INSERT INTO user_presence(user_id,blocked_at,status) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET blocked_at=excluded.blocked_at,status='blocked'", (uid, datetime.now().isoformat(timespec='seconds'), 'blocked'))
+            else:
+                conn.execute("UPDATE user_presence SET status='active' WHERE user_id=?", (uid,))
+            conn.commit()
+        if not row: return
+        joined = row['joined_at'] or datetime.now().isoformat()
+        try: duration = str(datetime.now() - datetime.fromisoformat(joined)).split('.')[0]
+        except Exception: duration = "غير معروف"
+        total = user_count()
+        msg = (f"🚨 المستخدم حظر البوت\n👤 {row['first_name'] or 'بدون اسم'}\n🔗 @{row['username'] or 'لا يوجد'}\n🆔 {uid}\n⏳ مدة الاستخدام: {duration}\n👥 الإجمالي: {total}" if blocked_now else f"✅ المستخدم رجع تاني\n👤 {row['first_name'] or 'بدون اسم'}\n🔗 @{row['username'] or 'لا يوجد'}\n🆔 {uid}\n👥 الإجمالي: {total}")
+        for admin in ADMIN_IDS:
+            try: await context.bot.send_message(chat_id=admin, text=msg)
+            except Exception: logger.exception("تعذر إرسال إشعار حالة المستخدم")
+    except Exception: logger.exception("خطأ في معالج my_chat_member")
 
 async def admin_publish_job(context):
     await admin_panel.auto_publish_tick(context, CHANNEL_ID, random_dhikr_text)
@@ -1278,6 +1412,27 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             pass
 
+
+async def daily_dhikr_tick(context):
+    try:
+        with db_connect() as conn: users=[r[0] for r in conn.execute("SELECT user_id FROM daily_dhikr_subscriptions WHERE enabled=1")]
+        today=date.today().isoformat()
+        with db_connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS daily_dhikr_sent(user_id INTEGER, sent_date TEXT, PRIMARY KEY(user_id,sent_date))")
+            sent={r[0] for r in conn.execute("SELECT user_id FROM daily_dhikr_sent WHERE sent_date=?",(today,))}
+        text="🌿 ذكر اليوم\n\n"+random_dhikr_text()+"\n\nاللهم أعنّا على ذكرك وشكرك وحسن عبادتك."
+        for uid in users:
+            if uid in sent: continue
+            try:
+                await context.bot.send_message(chat_id=uid,text=text)
+                with db_connect() as conn: conn.execute("INSERT OR IGNORE INTO daily_dhikr_sent(user_id,sent_date) VALUES(?,?)",(uid,today)); conn.commit()
+            except Exception: logger.exception("تعذر إرسال ذكر اليوم للمستخدم %s",uid)
+    except Exception: logger.exception("خطأ مهمة ذكر اليوم")
+
+
+async def full_daily_backup_job(context):
+    try: await full_backup.send_backup(context.bot, ADMIN_IDS, db_connect, "💾 النسخة الاحتياطية الكاملة اليومية")
+    except Exception: logger.exception("فشل النسخ الاحتياطي اليومي الكامل")
 
 async def prayer_reminder_job(context):
     await prayer_reminders.tick(context.bot)
@@ -1314,6 +1469,7 @@ def main():
     app.add_handler(CommandHandler("broadcast", broadcast_start))
     app.add_handler(CommandHandler("publish", publish_start))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(ChatMemberHandler(chat_member_status, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.Document.ALL, restore_admin_backup))
     app.add_handler(MessageHandler(filters.PHOTO, handle_admin_photo))
     app.add_handler(MessageHandler(filters.LOCATION, receive_location))
@@ -1325,7 +1481,8 @@ def main():
         app.job_queue.run_repeating(allah_name_job, interval=300, first=20, name="allah-name-daily")
         app.job_queue.run_repeating(group_khatma_job, interval=60, first=30, name="group-khatma-completion")
         app.job_queue.run_repeating(admin_publish_job, interval=60, first=45, name="admin-auto-publish")
-        app.job_queue.run_repeating(admin_panel_extra.daily_backup, interval=86400, first=86400, name="admin-daily-backup")
+        app.job_queue.run_repeating(full_daily_backup_job, interval=86400, first=86400, name="noor-full-daily-backup")
+        app.job_queue.run_daily(daily_dhikr_tick, time=datetime.strptime("09:00", "%H:%M").time().replace(tzinfo=ZoneInfo("Africa/Cairo")), name="noor-daily-dhikr")
     else:
         logger.warning("التذكيرات تحتاج تثبيت python-telegram-bot[job-queue].")
     logger.info("تم تشغيل نور | NOOR BOT")
