@@ -9,7 +9,7 @@ import random
 import sqlite3
 import logging
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -21,7 +21,7 @@ from telegram.ext import (
 
 # ==================== الإعدادات الأساسية ====================
 BOT_TOKEN = "9080205912:AAFtA01c5R1kd2CApj6YafH_ueDr8DsJAgk"
-ADMIN_ID = 123456789
+ADMIN_ID = 8831078167
 CHANNEL_ID = "@Noor_Islamic_Channel"
 
 # ==================== إعدادات عامة ====================
@@ -99,6 +99,23 @@ def init_db():
             goal INTEGER DEFAULT 0,
             is_custom INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (user_id, dhikr_key))""")
+        # جداول الإضافات الجديدة؛ لا يتم حذف أو تعديل الجداول القديمة.
+        conn.execute("""CREATE TABLE IF NOT EXISTS tasbeeh_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            dhikr_key TEXT NOT NULL, created_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS tasbeeh_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+            dhikr_key TEXT NOT NULL, completed_at TEXT NOT NULL)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS user_settings (
+            user_id INTEGER PRIMARY KEY, tasbeeh_reminder TEXT, morning_reminder TEXT,
+            evening_reminder TEXT, azkar_reminder TEXT, enabled INTEGER NOT NULL DEFAULT 1)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS azkar_progress (
+            user_id INTEGER NOT NULL, period TEXT NOT NULL, dhikr_key TEXT NOT NULL,
+            dhikr_text TEXT NOT NULL, count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY(user_id, period, dhikr_key))""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS daily_wird (
+            user_id INTEGER PRIMARY KEY, pages INTEGER NOT NULL DEFAULT 2,
+            completed_date TEXT)""")
         conn.commit()
 
 
@@ -251,7 +268,10 @@ def main_keyboard():
         [InlineKeyboardButton("🎧 الاستماع", callback_data="menu:audio"), InlineKeyboardButton("📚 حديث اليوم", callback_data="menu:hadith")],
         [InlineKeyboardButton("🌙 التاريخ الهجري", callback_data="menu:hijri"), InlineKeyboardButton("🧭 القبلة", callback_data="menu:qibla")],
         [InlineKeyboardButton("📿 السبحة الإلكترونية", callback_data="menu:tasbeeh"), InlineKeyboardButton("🎮 المسابقة", callback_data="menu:quiz")],
-        [InlineKeyboardButton("🏆 لوحة الشرف", callback_data="menu:leaderboard"), InlineKeyboardButton("ℹ️ حول البوت", callback_data="menu:about")]
+        [InlineKeyboardButton("🏆 لوحة الشرف", callback_data="menu:leaderboard"), InlineKeyboardButton("ℹ️ حول البوت", callback_data="menu:about")],
+        [InlineKeyboardButton("🌅 أذكار الصباح والمساء", callback_data="menu:azkar"), InlineKeyboardButton("📅 ورد القرآن اليومي", callback_data="menu:wird")],
+        [InlineKeyboardButton("⚙️ إعداداتي", callback_data="menu:settings"), InlineKeyboardButton("📤 مشاركة إنجازي", callback_data="menu:share")],
+        [InlineKeyboardButton("🏅 أكثر المسبّحين", callback_data="menu:tasbeeh_leaders")]
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -263,9 +283,13 @@ def home_text():
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    register_user(update.effective_user)
+    user = update.effective_user
+    with db_connect() as conn:
+        existed = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
+    register_user(user)
     context.user_data.clear()
-    await update.effective_message.reply_text(home_text(), reply_markup=main_keyboard())
+    intro = "\n\n📢 مرحبًا بك! من القائمة تقدر تستخدم القرآن والاستماع والسبحة والأذكار والورد اليومي. كل اختياراتك من الأزرار داخل الرسالة." if not existed else ""
+    await update.effective_message.reply_text(home_text() + intro, reply_markup=main_keyboard())
 
 
 # ==================== مواقيت الصلاة والمدن ====================
@@ -581,12 +605,24 @@ async def show_dhikr_list(query, user_id):
     await edit_screen(query, f"📿 اختر الذكر الذي تريد التسبيح به:\nلكل ذكر عدّاد وهدف مستقل.\n\nإجمالي التسبيحات: {total}", dhikr_list_keyboard(user_id))
 
 
-def dhikr_detail_keyboard(key):
+def dhikr_detail_keyboard(key, goal=0):
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📿 تسبيح +1", callback_data=f"dhadd:{key}"), InlineKeyboardButton("🔄 تصفير", callback_data=f"dhreset:{key}")],
-        [InlineKeyboardButton("🎯 الهدف: بدون", callback_data=f"dhgoal:{key}:0"), InlineKeyboardButton("33", callback_data=f"dhgoal:{key}:33"), InlineKeyboardButton("100", callback_data=f"dhgoal:{key}:100")],
+        [InlineKeyboardButton("📿 سبّح", callback_data=f"ts:add:{key}")],
+        [InlineKeyboardButton("33", callback_data=f"ts:goal:{key}:33"), InlineKeyboardButton("50", callback_data=f"ts:goal:{key}:50"), InlineKeyboardButton("99", callback_data=f"ts:goal:{key}:99"), InlineKeyboardButton("100", callback_data=f"ts:goal:{key}:100")],
+        [InlineKeyboardButton("➖", callback_data=f"ts:adjust:{key}:-1"), InlineKeyboardButton(f"🎯 الهدف {goal or '—'}", callback_data=f"ts:goal:{key}:0"), InlineKeyboardButton("➕", callback_data=f"ts:adjust:{key}:1")],
+        [InlineKeyboardButton("↩️ تراجع -1", callback_data=f"ts:undo:{key}"), InlineKeyboardButton("🔄 تصفير", callback_data=f"ts:reset:{key}")],
+        [InlineKeyboardButton("🔁 تغيير الذكر", callback_data="menu:tasbeeh"), InlineKeyboardButton("📊 إحصائياتي", callback_data="ts:stats")],
+        [InlineKeyboardButton("⏰ تذكير السبحة", callback_data="settings:tasbeeh")],
         [back_button("dhikr_list")]
     ])
+
+
+def progress_bar(count, goal):
+    if not goal:
+        return "الهدف غير محدد"
+    pct = min(100, int(count * 100 / goal))
+    filled = min(10, pct // 10)
+    return f"{'▓' * filled}{'░' * (10-filled)} {pct}% ({min(count, goal)}/{goal})"
 
 
 async def show_dhikr_detail(query, user_id, key, notice=""):
@@ -595,13 +631,124 @@ async def show_dhikr_detail(query, user_id, key, notice=""):
         await show_dhikr_list(query, user_id)
         return
     goal = row["goal"] or 0
-    goal_text = str(goal) if goal else "بدون هدف"
-    text = f"📿 {row['dhikr_text']}\n\nالعداد: {row['count']}\nالهدف: {goal_text}"
-    if goal and row["count"] >= goal:
-        text += "\n\n🎉 أحسنت! وصلت إلى هدفك."
+    text = f"📿 {row['dhikr_text']}\n\nالعداد: {row['count']}\n{progress_bar(row['count'], goal)}\nالهدف: {goal or 'بدون هدف'}"
     if notice:
         text = notice + "\n\n" + text
-    await edit_screen(query, text, dhikr_detail_keyboard(key))
+    await edit_screen(query, text, dhikr_detail_keyboard(key, goal))
+
+
+# ==================== إحصائيات السبحة والأذكار والورد والتذكيرات ====================
+AZKAR_ITEMS = {
+    "morning": [("m1","أصبحنا وأصبح الملك لله"),("m2","اللهم بك أصبحنا وبك أمسينا"),("m3","رضيت بالله ربًا وبالإسلام دينًا وبمحمد ﷺ نبيًا"),("m4","سبحان الله وبحمده"),("m5","أستغفر الله وأتوب إليه")],
+    "evening": [("e1","أمسينا وأمسى الملك لله"),("e2","اللهم بك أمسينا وبك أصبحنا"),("e3","رضيت بالله ربًا وبالإسلام دينًا وبمحمد ﷺ نبيًا"),("e4","سبحان الله وبحمده"),("e5","أستغفر الله وأتوب إليه")]
+}
+
+def ensure_azkar(user_id,period):
+    with db_connect() as conn:
+        for key,txt in AZKAR_ITEMS[period]: conn.execute("INSERT OR IGNORE INTO azkar_progress(user_id,period,dhikr_key,dhikr_text) VALUES(?,?,?,?)",(user_id,period,key,txt))
+        conn.commit()
+
+def show_settings_keyboard(user_id):
+    settings=get_settings(user_id)
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⏰ تذكير السبحة",callback_data="settings:tasbeeh")],[InlineKeyboardButton("🌅 تذكير الصباح",callback_data="settings:morning")],[InlineKeyboardButton("🌇 تذكير المساء",callback_data="settings:evening")],[InlineKeyboardButton("🔕 إيقاف كل التذكيرات",callback_data="settings:off")],[back_button()]])
+
+def get_settings(user_id):
+    with db_connect() as conn:
+        row=conn.execute("SELECT * FROM user_settings WHERE user_id=?",(user_id,)).fetchone()
+    return dict(row) if row else {"tasbeeh_reminder":None,"morning_reminder":None,"evening_reminder":None,"enabled":1}
+
+def save_reminder(user_id,kind,value):
+    col={"tasbeeh":"tasbeeh_reminder","morning":"morning_reminder","evening":"evening_reminder"}.get(kind)
+    if not col: return
+    with db_connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO user_settings(user_id) VALUES(?)",(user_id,))
+        conn.execute(f"UPDATE user_settings SET {col}=?,enabled=1 WHERE user_id=?",(value,user_id)); conn.commit()
+
+async def show_settings(query,user_id):
+    st=get_settings(user_id)
+    txt=("⚙️ إعدادات التذكير\n\n"+f"السبحة: {st.get('tasbeeh_reminder') or 'متوقف'}\n"+f"أذكار الصباح: {st.get('morning_reminder') or 'متوقف'}\n"+f"أذكار المساء: {st.get('evening_reminder') or 'متوقف'}")
+    await edit_screen(query,txt,show_settings_keyboard(user_id))
+
+async def show_azkar_menu(query):
+    await edit_screen(query,"🌅 أذكار الصباح والمساء\nاختر الفترة لعرض الأذكار وعدّاد كل ذكر.",InlineKeyboardMarkup([[InlineKeyboardButton("🌅 أذكار الصباح",callback_data="az:period:morning")],[InlineKeyboardButton("🌇 أذكار المساء",callback_data="az:period:evening")],[InlineKeyboardButton("⏰ ضبط التذكيرات",callback_data="menu:settings")],[back_button()]]))
+
+async def show_azkar_period(query,period,user_id):
+    ensure_azkar(user_id,period)
+    with db_connect() as conn: rows=conn.execute("SELECT * FROM azkar_progress WHERE user_id=? AND period=? ORDER BY rowid",(user_id,period)).fetchall()
+    title="🌅 أذكار الصباح" if period=="morning" else "🌇 أذكار المساء"
+    lines=[title,"\nاضغط على الذكر لزيادة عدّاده:"]
+    buttons=[]
+    for r in rows:
+        lines.append(f"{r['dhikr_text']} — {r['count']}")
+        buttons.append([InlineKeyboardButton(f"📿 {r['dhikr_text'][:28]} ({r['count']})",callback_data=f"az:add:{period}:{r['dhikr_key']}"),InlineKeyboardButton("تصفير",callback_data=f"az:reset:{period}:{r['dhikr_key']}")])
+    buttons += [[InlineKeyboardButton("⏰ التذكيرات",callback_data="menu:settings")],[back_button("azkar")]]
+    await edit_screen(query,"\n".join(lines),InlineKeyboardMarkup(buttons))
+
+async def show_wird(query,user_id,notice=""):
+    with db_connect() as conn: row=conn.execute("SELECT * FROM daily_wird WHERE user_id=?",(user_id,)).fetchone()
+    pages=row["pages"] if row else 2
+    done=bool(row and row["completed_date"]==date.today().isoformat())
+    txt=f"📅 ورد القرآن اليومي\n\nوردك المحدد: {pages} صفحة يوميًا\nحالة اليوم: {'✅ مكتمل' if done else '⏳ لم يكتمل بعد'}"
+    if notice: txt=notice+"\n\n"+txt
+    kb=InlineKeyboardMarkup([[InlineKeyboardButton("📄 تغيير عدد الصفحات",callback_data="wird:pages")],[InlineKeyboardButton("✅ خلصت وردي",callback_data="wird:done")],[back_button()]])
+    await edit_screen(query,txt,kb)
+
+async def show_share(query,user_id):
+    total=get_tasbeeh(user_id)
+    text=f"أنجزت {total} تسبيحة مع نور | NOOR BOT 🤍"
+    url="https://t.me/share/url?url=&text="+httpx.QueryParams({"text":text}).get("text")
+    await edit_screen(query,f"📤 شارك إنجازك مع أصدقائك\n\n{text}",InlineKeyboardMarkup([[InlineKeyboardButton("📤 مشاركة الإنجاز",url=url)],[back_button()]]))
+
+async def show_tasbeeh_leaderboard(query):
+    with db_connect() as conn:
+        rows=conn.execute("SELECT u.first_name,u.username,COUNT(e.id) AS total FROM tasbeeh_events e LEFT JOIN users u ON u.user_id=e.user_id GROUP BY e.user_id ORDER BY total DESC LIMIT 10").fetchall()
+    if not rows: text_value="🏅 لوحة شرف المسبّحين\n\nابدأ التسبيح لتظهر هنا."
+    else:
+        lines=["🏅 أكثر 10 مسبّحين\n"]
+        for i,r in enumerate(rows,1): lines.append(f"{i}. {r['first_name'] or 'مستخدم'} — {r['total']} تسبيحة")
+        text_value="\n".join(lines)
+    await edit_screen(query,text_value,InlineKeyboardMarkup([[back_button()]]))
+
+
+async def show_tasbeeh_stats(query,user_id):
+    now=datetime.now(); today=now.date().isoformat(); week=(now-timedelta(days=6)).isoformat(timespec="seconds")
+    with db_connect() as conn:
+        d=conn.execute("SELECT COUNT(*) n FROM tasbeeh_events WHERE user_id=? AND substr(created_at,1,10)=?",(user_id,today)).fetchone()["n"]
+        w=conn.execute("SELECT COUNT(*) n FROM tasbeeh_events WHERE user_id=? AND created_at>=?",(user_id,week)).fetchone()["n"]
+        alltime=conn.execute("SELECT COUNT(*) n FROM tasbeeh_events WHERE user_id=?",(user_id,)).fetchone()["n"]
+        sessions=conn.execute("SELECT COUNT(*) n FROM tasbeeh_sessions WHERE user_id=?",(user_id,)).fetchone()["n"]
+        top=conn.execute("SELECT dhikr_key,COUNT(*) n FROM tasbeeh_events WHERE user_id=? GROUP BY dhikr_key ORDER BY n DESC LIMIT 1",(user_id,)).fetchone()
+        days=conn.execute("SELECT DISTINCT substr(created_at,1,10) d FROM tasbeeh_events WHERE user_id=? ORDER BY d DESC",(user_id,)).fetchall()
+    streak=0; expected=now.date()
+    for r in days:
+        day=date.fromisoformat(r["d"])
+        if day==expected: streak+=1; expected-=timedelta(days=1)
+        elif day<expected: break
+    dh=get_dhikr(user_id,top["dhikr_key"]) if top else None
+    txt=f"📊 إحصائياتي\n\nاليوم: {d} تسبيحة\nآخر 7 أيام: {w}\nكل الوقت: {alltime}\nالجلسات المكتملة: {sessions}\nأكثر ذكر: {dh['dhikr_text'] if dh else 'لا يوجد بعد'}\nالأيام المتتالية: {streak} يوم"
+    await edit_screen(query,txt,InlineKeyboardMarkup([[back_button("dhikr_list")]]))
+
+async def refresh_tasbeeh_job(context):
+    d=context.job.data; row=get_dhikr(d["user_id"],d["key"])
+    if not row: return
+    goal=row["goal"] or 0; txt=f"📿 {row['dhikr_text']}\n\nالعداد: {row['count']}\n{progress_bar(row['count'],goal)}\nالهدف: {goal or 'بدون هدف'}"
+    try: await context.bot.edit_message_text(chat_id=d["chat_id"],message_id=d["message_id"],text=txt,reply_markup=dhikr_detail_keyboard(d["key"],goal))
+    except Exception: pass
+
+async def reminder_tick(context):
+    now=datetime.now().strftime("%H:%M")
+    with db_connect() as conn: rows=conn.execute("SELECT * FROM user_settings WHERE enabled=1").fetchall()
+    for row in rows:
+        for kind,col in (("tasbeeh","tasbeeh_reminder"),("morning","morning_reminder"),("evening","evening_reminder")):
+            if row[col]==now:
+                key=f"reminder_sent:{row['user_id']}:{kind}:{date.today().isoformat()}:{now}"
+                with db_connect() as conn:
+                    if conn.execute("SELECT 1 FROM admin_data WHERE key=?",(key,)).fetchone(): continue
+                    conn.execute("CREATE TABLE IF NOT EXISTS admin_data(key TEXT PRIMARY KEY,value TEXT)")
+                    conn.execute("INSERT OR REPLACE INTO admin_data(key,value) VALUES(?,?)",(key,"1")); conn.commit()
+                msg={"tasbeeh":"📿 حان وقت ورد السبحة اليومي. افتح نور وأكمل ذكرك.","morning":"🌅 حان وقت أذكار الصباح.","evening":"🌇 حان وقت أذكار المساء."}[kind]
+                try: await context.bot.send_message(row["user_id"],msg,reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("فتح نور",callback_data="menu:tasbeeh")]]))
+                except Exception: pass
 
 
 # ==================== المسابقة ولوحة الشرف ====================
@@ -703,6 +850,12 @@ async def go_back(query, context, target):
             await show_reciters(query, context)
     elif target == "dhikr_list":
         await show_dhikr_list(query, query.from_user.id)
+    elif target == "azkar":
+        await show_azkar_menu(query)
+    elif target == "settings":
+        await show_settings(query, query.from_user.id)
+    elif target == "wird":
+        await show_wird(query, query.from_user.id)
     else:
         await edit_screen(query, home_text(), main_keyboard())
 
@@ -729,6 +882,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await ask_location(query)
         elif section == "tasbeeh":
             await show_dhikr_list(query, user_id)
+        elif section == "azkar":
+            await show_azkar_menu(query)
+        elif section == "wird":
+            await show_wird(query, user_id)
+        elif section == "settings":
+            await show_settings(query, user_id)
+        elif section == "share":
+            await show_share(query, user_id)
         elif section == "quiz":
             try:
                 await start_quiz(query, context)
@@ -737,6 +898,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await edit_screen(query, "تعذر بدء المسابقة. تحقق من ملف questions.json بجوار bot.py.", InlineKeyboardMarkup([[back_button()]]))
         elif section == "leaderboard":
             await edit_screen(query, await leaderboard_text(), InlineKeyboardMarkup([[back_button()]]))
+        elif section == "tasbeeh_leaders":
+            await show_tasbeeh_leaderboard(query)
         elif section == "about":
             await edit_screen(query, "✨ نور | NOOR BOT\nبوت إسلامي يضم مواقيت الصلاة والقرآن والاستماع والأحاديث والسبحة والمسابقة.\n\n👨‍💻 المطور: @elite_fx_editor", InlineKeyboardMarkup([[back_button()]]))
 
@@ -802,8 +965,96 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         set_dhikr_goal(user_id, key, int(goal))
         await show_dhikr_detail(query, user_id, key, "🎯 تم تحديث الهدف.")
     elif data == "dhikr_add_custom":
-        context.user_data["awaiting_custom_dhikr"] = True
-        await edit_screen(query, "✍️ اكتب الذكر الخاص بك في رسالة منفصلة (حتى 100 حرف).", InlineKeyboardMarkup([[back_button("dhikr_list")]]))
+        context.user_data["input_action"] = "custom_dhikr"
+        context.user_data["input_message"] = (query.message.chat_id, query.message.message_id)
+        await edit_screen(query, "✍️ اكتب الذكر الخاص بك (حتى 100 حرف).", InlineKeyboardMarkup([[back_button("dhikr_list")]]))
+
+    elif data.startswith("ts:"):
+        parts = data.split(":")
+        action = parts[1]
+        if action == "stats":
+            await show_tasbeeh_stats(query, user_id)
+        elif action == "add":
+            key = parts[2]
+            row = get_dhikr(user_id, key)
+            if row:
+                before = row["count"]
+                increment_dhikr(user_id, key)
+                now = datetime.now().isoformat(timespec="seconds")
+                with db_connect() as conn:
+                    conn.execute("INSERT INTO tasbeeh_events(user_id,dhikr_key,created_at) VALUES(?,?,?)", (user_id,key,now))
+                    goal = row["goal"] or 0
+                    if goal and before < goal <= before + 1:
+                        conn.execute("INSERT INTO tasbeeh_sessions(user_id,dhikr_key,completed_at) VALUES(?,?,?)", (user_id,key,now))
+                    conn.commit()
+                # حماية من التحديث المتكرر: تسجيل كل ضغطة فورًا، وتحديث الشاشة مرة كل ثانية.
+                last = context.user_data.get("last_tasbeeh_edit", 0)
+                if time.monotonic() - last >= 1.0:
+                    context.user_data["last_tasbeeh_edit"] = time.monotonic()
+                    notice = "🎉 ما شاء الله! اكتمل الهدف، أحسنت." if goal and before < goal <= before+1 else ""
+                    await show_dhikr_detail(query, user_id, key, notice)
+                else:
+                    await query.answer("تم تسجيل التسبيحة 📿")
+                    context.user_data["pending_tasbeeh"] = {"chat_id": query.message.chat_id, "message_id": query.message.message_id, "key": key, "user_id": user_id}
+                    if context.job_queue and not context.job_queue.get_jobs_by_name(f"ts-refresh-{user_id}"):
+                        context.job_queue.run_once(refresh_tasbeeh_job, 1.0, data={"user_id":user_id,"chat_id":query.message.chat_id,"message_id":query.message.message_id,"key":key}, name=f"ts-refresh-{user_id}")
+        elif action == "goal":
+            key, goal = parts[2], int(parts[3])
+            set_dhikr_goal(user_id, key, goal)
+            await show_dhikr_detail(query, user_id, key, "🎯 تم تحديث الهدف.")
+        elif action == "adjust":
+            key, delta = parts[2], int(parts[3])
+            row = get_dhikr(user_id,key)
+            if row:
+                current = row["goal"] or 33
+                set_dhikr_goal(user_id,key,max(33,min(100,current+int(delta))))
+                await show_dhikr_detail(query,user_id,key,"تم تعديل الهدف.")
+        elif action == "undo":
+            key=parts[2]
+            with db_connect() as conn:
+                conn.execute("UPDATE dhikr_counters SET count=MAX(0,count-1) WHERE user_id=? AND dhikr_key=?",(user_id,key))
+                conn.execute("UPDATE users SET tasbeeh=MAX(0,tasbeeh-1) WHERE user_id=?",(user_id,))
+                conn.execute("DELETE FROM tasbeeh_events WHERE id=(SELECT id FROM tasbeeh_events WHERE user_id=? AND dhikr_key=? ORDER BY id DESC LIMIT 1)",(user_id,key))
+                conn.commit()
+            await show_dhikr_detail(query,user_id,key,"↩️ تم التراجع عن آخر تسبيحة.")
+        elif action == "reset":
+            key=parts[2]
+            reset_dhikr(user_id,key)
+            await show_dhikr_detail(query,user_id,key,"🔄 تم تصفير العداد.")
+
+    elif data.startswith("az:"):
+        parts=data.split(":")
+        if parts[1] == "period": await show_azkar_period(query,parts[2],user_id)
+        elif parts[1] == "add":
+            period,key=parts[2],parts[3]
+            with db_connect() as conn:
+                conn.execute("UPDATE azkar_progress SET count=count+1 WHERE user_id=? AND period=? AND dhikr_key=?",(user_id,period,key)); conn.commit()
+            await show_azkar_period(query,period,user_id)
+        elif parts[1] == "reset":
+            period,key=parts[2],parts[3]
+            with db_connect() as conn:
+                conn.execute("UPDATE azkar_progress SET count=0 WHERE user_id=? AND period=? AND dhikr_key=?",(user_id,period,key)); conn.commit()
+            await show_azkar_period(query,period,user_id)
+
+    elif data.startswith("wird:"):
+        action=data.split(":")[1]
+        if action=="done":
+            with db_connect() as conn:
+                conn.execute("INSERT INTO daily_wird(user_id,pages,completed_date) VALUES(?,2,?) ON CONFLICT(user_id) DO UPDATE SET completed_date=excluded.completed_date",(user_id,date.today().isoformat())); conn.commit()
+            await show_wird(query,user_id,"🌟 تقبل الله وردك!")
+        elif action=="pages":
+            context.user_data["input_action"]="wird_pages"; context.user_data["input_message"]=(query.message.chat_id,query.message.message_id)
+            await edit_screen(query,"📄 أرسل عدد الصفحات اليومي (من 1 إلى 100).",InlineKeyboardMarkup([[back_button("wird")]]))
+
+    elif data.startswith("settings:"):
+        kind=data.split(":",1)[1]
+        if kind == "off":
+            with db_connect() as conn:
+                conn.execute("UPDATE user_settings SET enabled=0,tasbeeh_reminder=NULL,morning_reminder=NULL,evening_reminder=NULL WHERE user_id=?",(user_id,)); conn.commit()
+            await show_settings(query,user_id)
+            return
+        context.user_data["input_action"]="reminder_"+kind; context.user_data["input_message"]=(query.message.chat_id,query.message.message_id)
+        await edit_screen(query,"⏰ أرسل وقت التذكير بصيغة 08:30، أو اكتب إيقاف لإلغاء التذكير.",InlineKeyboardMarkup([[back_button("settings")]]))
 
     elif data.startswith("answer:"):
         _, question_id, answer_index = data.split(":")
@@ -843,10 +1094,41 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
     register_user(update.effective_user)
+    text = (update.message.text or "").strip()
+    input_action = context.user_data.pop("input_action", None)
+    if input_action:
+        target = context.user_data.pop("input_message", None)
+        response = ""; keyboard = main_keyboard()
+        if input_action == "wird_pages":
+            try:
+                pages = int(text)
+                if not 1 <= pages <= 100: raise ValueError
+                with db_connect() as conn:
+                    conn.execute("INSERT INTO daily_wird(user_id,pages) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET pages=excluded.pages",(update.effective_user.id,pages)); conn.commit()
+                response = f"✅ تم ضبط وردك اليومي على {pages} صفحة."; keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("📅 عرض الورد",callback_data="menu:wird")],[back_button()]])
+            except ValueError:
+                response="أرسل رقمًا صحيحًا من 1 إلى 100."; context.user_data["input_action"]="wird_pages"; context.user_data["input_message"]=target
+        elif input_action.startswith("reminder_"):
+            kind=input_action.replace("reminder_","")
+            if text.strip()=="إيقاف":
+                save_reminder(update.effective_user.id,kind,None); response="🔕 تم إيقاف التذكير."
+            elif len(text)==5 and text[2]==":" and text[:2].isdigit() and text[3:].isdigit() and int(text[:2])<24 and int(text[3:])<60:
+                save_reminder(update.effective_user.id,kind,text); response=f"✅ تم ضبط التذكير يوميًا الساعة {text}."
+            else:
+                response="صيغة الوقت غير صحيحة. أرسل الوقت مثل 08:30 أو إيقاف."; context.user_data["input_action"]=input_action; context.user_data["input_message"]=target
+            keyboard=InlineKeyboardMarkup([[InlineKeyboardButton("⚙️ إعداداتي",callback_data="menu:settings")],[back_button()]])
+        elif input_action == "custom_dhikr":
+            if not text or len(text)>100:
+                response="الذكر لا بد أن يكون من 1 إلى 100 حرف."; context.user_data["input_action"]="custom_dhikr"; context.user_data["input_message"]=target
+            else:
+                add_custom_dhikr(update.effective_user.id,text); response="✅ تمت إضافة الذكر الخاص."; keyboard=dhikr_list_keyboard(update.effective_user.id)
+        if target:
+            try: await context.bot.edit_message_text(chat_id=target[0],message_id=target[1],text=response,reply_markup=keyboard)
+            except Exception: await update.message.reply_text(response,reply_markup=keyboard)
+        else: await update.message.reply_text(response,reply_markup=keyboard)
+        return
     if await admin_message(update, context):
         return
-
-    text = (update.message.text or "").strip()
     if context.user_data.pop("awaiting_custom_dhikr", False):
         if not text or len(text) > 100:
             context.user_data["awaiting_custom_dhikr"] = True
@@ -898,6 +1180,10 @@ def main():
     app.add_handler(MessageHandler(filters.LOCATION, receive_location))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(error_handler)
+    if app.job_queue:
+        app.job_queue.run_repeating(reminder_tick, interval=15, first=5, name="noor-reminders")
+    else:
+        logger.warning("التذكيرات تحتاج تثبيت python-telegram-bot[job-queue].")
     logger.info("تم تشغيل نور | NOOR BOT")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
