@@ -3,6 +3,7 @@
 # متوافق مع python-telegram-bot 20+
 
 import os
+import asyncio
 import json
 import math
 import random
@@ -22,6 +23,7 @@ import duas
 import zakat_calculator
 import dhikr_cards
 import group_khatma
+import admin_panel
 
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -30,7 +32,7 @@ from telegram.ext import (
 
 # ==================== الإعدادات الأساسية ====================
 BOT_TOKEN = "9080205912:AAFtA01c5R1kd2CApj6YafH_ueDr8DsJAgk"
-ADMIN_ID = 8831078167
+ADMIN_IDS = [8831078167]  # ضع رقم حسابك في تيليجرام هنا
 CHANNEL_ID = "@Noor_Islamic_Channel"
 
 # ==================== إعدادات عامة ====================
@@ -136,6 +138,7 @@ def register_user(user):
             first_name=excluded.first_name, username=excluded.username""",
             (user.id, user.first_name or "", user.username or "", datetime.now().isoformat(timespec="seconds")))
         conn.commit()
+    admin_panel.track_user(user)
 
 
 def save_city(user_id, city):
@@ -297,6 +300,12 @@ def home_text():
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
+    settings = admin_panel.load_settings()
+    if user.id in [int(x) for x in settings.get("blocked_users", [])]:
+        return
+    if settings.get("maintenance") and user.id not in ADMIN_IDS:
+        await update.effective_message.reply_text("🛠 البوت واقف للصيانة مؤقتًا. حاول مرة أخرى لاحقًا.")
+        return
     with db_connect() as conn:
         existed = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
     register_user(user)
@@ -597,6 +606,13 @@ async def ask_location(query):
 
 
 async def receive_location(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    settings = admin_panel.load_settings()
+    uid = update.effective_user.id if update.effective_user else 0
+    if uid in [int(x) for x in settings.get("blocked_users", [])]:
+        return
+    if settings.get("maintenance") and uid not in ADMIN_IDS:
+        await update.message.reply_text("🛠 البوت واقف للصيانة مؤقتًا. حاول مرة أخرى لاحقًا.")
+        return
     location = update.message.location
     try:
         data = await api_get(f"https://api.aladhan.com/v1/qibla/{location.latitude}/{location.longitude}")
@@ -797,23 +813,18 @@ async def leaderboard_text():
     return "\n".join(lines)
 
 
+def random_dhikr_text():
+    return random.choice([text for _, text in DEFAULT_DHIKR])
+
+
 # ==================== لوحة الأدمن ====================
 async def admin_command(update, context):
-    if update.effective_user.id != ADMIN_ID:
-        return
-    await update.effective_message.reply_text(
-        f"🛠 لوحة الأدمن\n\nعدد المستخدمين: {user_count()}\n\nاختر العملية:",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("📢 إذاعة رسالة", callback_data="admin:broadcast")],
-            [InlineKeyboardButton("📣 نشر في القناة", callback_data="admin:publish")],
-            [back_button()]
-        ])
-    )
+    await admin_panel.command(update, context, ADMIN_IDS)
 
 
 async def begin_admin_action(query, context, action):
-    if query.from_user.id != ADMIN_ID:
-        await query.answer("هذا القسم خاص بالمطور.", show_alert=True)
+    if query.from_user.id not in ADMIN_IDS:
+        await query.answer("هذا القسم خاص بالإدارة.", show_alert=True)
         return
     context.user_data["admin_action"] = action
     label = "رسالة الإذاعة" if action == "broadcast" else "منشور القناة"
@@ -822,27 +833,26 @@ async def begin_admin_action(query, context, action):
 
 async def admin_message(update, context):
     action = context.user_data.get("admin_action")
-    if not action or update.effective_user.id != ADMIN_ID:
+    if not action or update.effective_user.id not in ADMIN_IDS:
         return False
-    message = update.message.text or ""
+    message = update.message.text or update.message.caption or ""
     context.user_data.pop("admin_action", None)
     if action == "publish":
         try:
             await context.bot.send_message(chat_id=CHANNEL_ID, text=message)
-            await update.message.reply_text("✅ تم إرسال المنشور إلى القناة.", reply_markup=main_keyboard())
-        except Exception as exc:
-            logger.warning("فشل النشر في القناة: %s", exc)
-            await update.message.reply_text("تعذر النشر. تأكد أن البوت مشرف في القناة وأن CHANNEL_ID صحيح.", reply_markup=main_keyboard())
+            await update.message.reply_text("تم نشر الرسالة في القناة.")
+        except Exception:
+            await update.message.reply_text("تعذر النشر. راجع CHANNEL_ID وصلاحيات البوت.")
         return True
-    sent, failed = 0, 0
-    for user_id in all_user_ids():
+    sent = failed = 0
+    for target in all_user_ids():
         try:
-            await context.bot.send_message(chat_id=user_id, text=message)
+            await context.bot.send_message(chat_id=target, text=message)
             sent += 1
-        except Exception as exc:
-            logger.info("تعذر إرسال الإذاعة إلى %s: %s", user_id, exc)
+        except Exception:
             failed += 1
-    await update.message.reply_text(f"📢 انتهت الإذاعة.\nتم الإرسال: {sent}\nتعذر الإرسال: {failed}", reply_markup=main_keyboard())
+        await asyncio.sleep(0.05)
+    await update.message.reply_text(f"📢 انتهت الإذاعة\nوصلت: {sent}\nفشلت: {failed}")
     return True
 
 
@@ -879,9 +889,19 @@ async def go_back(query, context, target):
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
     data = query.data or ""
     user_id = query.from_user.id
+    admin_panel.track_user(query.from_user)
+    settings = admin_panel.load_settings()
+    if user_id in [int(x) for x in settings.get("blocked_users", [])]:
+        await query.answer()
+        return
+    if settings.get("maintenance") and user_id not in ADMIN_IDS and not data.startswith("ap:"):
+        await query.answer("🛠 البوت واقف للصيانة مؤقتًا.", show_alert=True)
+        return
+    if await admin_panel.handle_callback(query, context, ADMIN_IDS, db_connect, CHANNEL_ID, random_dhikr_text):
+        return
+    await query.answer()
 
     # تمرير الأزرار الجديدة إلى ملفات الميزات المستقلة قبل المعالج القديم.
     for feature_handler in (prayer_reminders.handle, allah_names.handle, prophets_stories.handle, weekly_challenge.handle, duas.handle, zakat_calculator.handle, dhikr_cards.handle, group_khatma.handle):
@@ -1124,6 +1144,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ==================== استقبال النصوص والأوامر ====================
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("admin_action", None)
+    context.user_data.pop("ap_wait", None)
+    context.user_data.pop("ap_broadcast_source", None)
     context.user_data.pop("awaiting_custom_dhikr", None)
     context.user_data.pop("awaiting_reciter_search", None)
     await update.effective_message.reply_text("تم إلغاء العملية.", reply_markup=main_keyboard())
@@ -1132,7 +1154,16 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
+    settings = admin_panel.load_settings()
+    uid = update.effective_user.id
+    if uid in [int(x) for x in settings.get("blocked_users", [])]:
+        return
+    if settings.get("maintenance") and uid not in ADMIN_IDS:
+        await update.message.reply_text("🛠 البوت واقف للصيانة مؤقتًا. حاول مرة أخرى لاحقًا.")
+        return
     register_user(update.effective_user)
+    if await admin_panel.handle_message(update, context, ADMIN_IDS, context.bot, db_connect):
+        return
     text = (update.message.text or "").strip()
     # استقبال مدخلات الحاسبة والبطاقات قبل معالج النصوص العام.
     if await zakat_calculator.handle_text(update, context):
@@ -1197,6 +1228,26 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("استخدم أزرار القائمة داخل الرسالة لاختيار القسم.", reply_markup=main_keyboard())
 
 
+async def handle_admin_photo(update, context):
+    uid = update.effective_user.id if update.effective_user else 0
+    settings = admin_panel.load_settings()
+    if uid in [int(x) for x in settings.get("blocked_users", [])]:
+        return
+    if settings.get("maintenance") and uid not in ADMIN_IDS:
+        await update.message.reply_text("🛠 البوت واقف للصيانة مؤقتًا. حاول مرة أخرى لاحقًا.")
+        return
+    if await admin_panel.handle_message(update, context, ADMIN_IDS, context.bot, db_connect):
+        return
+
+
+async def restore_admin_backup(update, context):
+    await admin_panel.restore_document(update, context, ADMIN_IDS)
+
+
+async def admin_publish_job(context):
+    await admin_panel.auto_publish_tick(context, CHANNEL_ID, random_dhikr_text)
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.exception("حدث خطأ أثناء معالجة تحديث: %s", context.error)
     if isinstance(update, Update) and update.effective_message:
@@ -1222,6 +1273,7 @@ def main():
     if BOT_TOKEN == "ضع_توكن_البوت_هنا" or not BOT_TOKEN.strip():
         raise SystemExit("ضع توكن البوت في المتغير BOT_TOKEN أعلى ملف bot.py")
     init_db()
+    admin_panel.init_db(db_connect)
     # إنشاء جداول الإضافات فقط، دون المساس بالجداول القديمة.
     prayer_reminders.init_db()
     allah_names.init_db()
@@ -1239,6 +1291,8 @@ def main():
     app.add_handler(CommandHandler("broadcast", broadcast_start))
     app.add_handler(CommandHandler("publish", publish_start))
     app.add_handler(CallbackQueryHandler(handle_callback))
+    app.add_handler(MessageHandler(filters.Document.ALL, restore_admin_backup))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_admin_photo))
     app.add_handler(MessageHandler(filters.LOCATION, receive_location))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(error_handler)
@@ -1247,6 +1301,7 @@ def main():
         app.job_queue.run_repeating(prayer_reminder_job, interval=60, first=10, name="prayer-reminder-check")
         app.job_queue.run_repeating(allah_name_job, interval=300, first=20, name="allah-name-daily")
         app.job_queue.run_repeating(group_khatma_job, interval=60, first=30, name="group-khatma-completion")
+        app.job_queue.run_repeating(admin_publish_job, interval=60, first=45, name="admin-auto-publish")
     else:
         logger.warning("التذكيرات تحتاج تثبيت python-telegram-bot[job-queue].")
     logger.info("تم تشغيل نور | NOOR BOT")
@@ -1254,7 +1309,7 @@ def main():
 
 
 async def begin_admin_action_from_command(update, context, action):
-    if update.effective_user.id != ADMIN_ID:
+    if update.effective_user.id not in ADMIN_IDS:
         return
     context.user_data["admin_action"] = action
     label = "رسالة الإذاعة" if action == "broadcast" else "منشور القناة"
