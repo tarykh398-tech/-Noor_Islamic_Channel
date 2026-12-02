@@ -24,6 +24,7 @@ import zakat_calculator
 import dhikr_cards
 import group_khatma
 import admin_panel
+import admin_panel_extra
 
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
@@ -33,7 +34,7 @@ from telegram.ext import (
 # ==================== الإعدادات الأساسية ====================
 BOT_TOKEN = "9080205912:AAFtA01c5R1kd2CApj6YafH_ueDr8DsJAgk"
 ADMIN_IDS = [8831078167]  # ضع رقم حسابك في تيليجرام هنا
-CHANNEL_ID = "@Noor_Islamic_Channel"
+CHANNEL_ID = "@hjknkkslmslsmlzmzn"
 
 # ==================== إعدادات عامة ====================
 DB_FILE = "noor_bot.db"                 # نفس قاعدة البيانات القديمة دون حذفها
@@ -287,7 +288,7 @@ def main_keyboard():
         [InlineKeyboardButton("🔔 تذكير الصلاة", callback_data="menu:prayer_reminders"), InlineKeyboardButton("🌿 أسماء الله الحسنى", callback_data="menu:allah_names")],
         [InlineKeyboardButton("📚 قصص الأنبياء", callback_data="menu:prophets"), InlineKeyboardButton("🏆 تحدي الأسبوع", callback_data="menu:weekly_challenge")],
         [InlineKeyboardButton("🤲 الدعاء المستجاب", callback_data="menu:duas"), InlineKeyboardButton("💰 زكاة المال", callback_data="menu:zakat")],
-        [InlineKeyboardButton("🖼️ بطاقات الأذكار", callback_data="menu:dhikr_cards"), InlineKeyboardButton("📖 ختمة جماعية", callback_data="menu:khatma")]
+        [InlineKeyboardButton("🎴 بطاقات الأذكار", callback_data="menu:dhikr_cards"), InlineKeyboardButton("📖 ختمة جماعية", callback_data="menu:khatma")]
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -309,13 +310,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     with db_connect() as conn:
         existed = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
     register_user(user)
+    # إشعار خاص للأدمن عند دخول مستخدم جديد (اختياري من لوحة الإدارة).
+    if not existed and settings.get("notify_new_users", False):
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(chat_id=admin_id, text=f"🆕 مستخدم جديد دخل نور | NOOR BOT\nالاسم: {user.first_name or 'بدون اسم'}\nUsername: @{user.username or 'بدون username'}\n🆔 ID: {user.id}")
+            except Exception:
+                logger.exception("تعذر إرسال إشعار المستخدم الجديد")
     # روابط الانضمام للختمة الجماعية تُعالج قبل شاشة الترحيب.
     if context.args and context.args[0].startswith("kh_"):
         await group_khatma.join_start(update, context, context.args[0][3:])
         return
     context.user_data.clear()
     intro = "\n\n📢 مرحبًا بك! من القائمة تقدر تستخدم القرآن والاستماع والسبحة والأذكار والورد اليومي. كل اختياراتك من الأزرار داخل الرسالة." if not existed else ""
-    await update.effective_message.reply_text(home_text() + intro, reply_markup=main_keyboard())
+    await update.effective_message.reply_text((settings.get("welcome_text") or home_text()) + intro, reply_markup=main_keyboard())
 
 
 # ==================== مواقيت الصلاة والمدن ====================
@@ -819,7 +827,7 @@ def random_dhikr_text():
 
 # ==================== لوحة الأدمن ====================
 async def admin_command(update, context):
-    await admin_panel.command(update, context, ADMIN_IDS)
+    await admin_panel_extra.command(update, context, ADMIN_IDS)
 
 
 async def begin_admin_action(query, context, action):
@@ -899,7 +907,16 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if settings.get("maintenance") and user_id not in ADMIN_IDS and not data.startswith("ap:"):
         await query.answer("🛠 البوت واقف للصيانة مؤقتًا.", show_alert=True)
         return
+    if await admin_panel_extra.handle_callback(query, context, ADMIN_IDS, db_connect):
+        return
     if await admin_panel.handle_callback(query, context, ADMIN_IDS, db_connect, CHANNEL_ID, random_dhikr_text):
+        return
+    # بطاقات الأذكار متوقفة افتراضيًا وتعرض رسالة التطوير فقط.
+    if data == "menu:dhikr_cards" and not settings.get("dhikr_cards_enabled", False):
+        await edit_screen(query, "🚧 هذه الميزة تحت التطوير، قريبًا إن شاء الله", InlineKeyboardMarkup([[back_button()]]))
+        return
+    if data.startswith("card:") and not settings.get("dhikr_cards_enabled", False):
+        await edit_screen(query, "🚧 هذه الميزة تحت التطوير، قريبًا إن شاء الله", InlineKeyboardMarkup([[back_button()]]))
         return
     await query.answer()
 
@@ -1162,6 +1179,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("🛠 البوت واقف للصيانة مؤقتًا. حاول مرة أخرى لاحقًا.")
         return
     register_user(update.effective_user)
+    if await admin_panel_extra.handle_message(update, context, ADMIN_IDS):
+        return
     if await admin_panel.handle_message(update, context, ADMIN_IDS, context.bot, db_connect):
         return
     text = (update.message.text or "").strip()
@@ -1236,12 +1255,14 @@ async def handle_admin_photo(update, context):
     if settings.get("maintenance") and uid not in ADMIN_IDS:
         await update.message.reply_text("🛠 البوت واقف للصيانة مؤقتًا. حاول مرة أخرى لاحقًا.")
         return
+    if await admin_panel_extra.handle_message(update, context, ADMIN_IDS):
+        return
     if await admin_panel.handle_message(update, context, ADMIN_IDS, context.bot, db_connect):
         return
 
 
 async def restore_admin_backup(update, context):
-    await admin_panel.restore_document(update, context, ADMIN_IDS)
+    await admin_panel_extra.restore_document(update, context, ADMIN_IDS)
 
 
 async def admin_publish_job(context):
@@ -1249,6 +1270,7 @@ async def admin_publish_job(context):
 
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    admin_panel_extra.record_error(context.error)
     logger.exception("حدث خطأ أثناء معالجة تحديث: %s", context.error)
     if isinstance(update, Update) and update.effective_message:
         try:
@@ -1285,6 +1307,7 @@ def main():
     load_questions()
 
     app = Application.builder().token(BOT_TOKEN).build()
+    app.bot_data["admin_ids"] = list(ADMIN_IDS)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_command))
     app.add_handler(CommandHandler("cancel", cancel))
@@ -1302,6 +1325,7 @@ def main():
         app.job_queue.run_repeating(allah_name_job, interval=300, first=20, name="allah-name-daily")
         app.job_queue.run_repeating(group_khatma_job, interval=60, first=30, name="group-khatma-completion")
         app.job_queue.run_repeating(admin_publish_job, interval=60, first=45, name="admin-auto-publish")
+        app.job_queue.run_repeating(admin_panel_extra.daily_backup, interval=86400, first=86400, name="admin-daily-backup")
     else:
         logger.warning("التذكيرات تحتاج تثبيت python-telegram-bot[job-queue].")
     logger.info("تم تشغيل نور | NOOR BOT")
