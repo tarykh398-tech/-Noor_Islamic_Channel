@@ -14,6 +14,15 @@ from datetime import date, datetime, timedelta
 import httpx
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
+import prayer_reminders
+import allah_names
+import prophets_stories
+import weekly_challenge
+import duas
+import zakat_calculator
+import dhikr_cards
+import group_khatma
+
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ContextTypes, filters
@@ -271,7 +280,11 @@ def main_keyboard():
         [InlineKeyboardButton("🏆 لوحة الشرف", callback_data="menu:leaderboard"), InlineKeyboardButton("ℹ️ حول البوت", callback_data="menu:about")],
         [InlineKeyboardButton("🌅 أذكار الصباح والمساء", callback_data="menu:azkar"), InlineKeyboardButton("📅 ورد القرآن اليومي", callback_data="menu:wird")],
         [InlineKeyboardButton("⚙️ إعداداتي", callback_data="menu:settings"), InlineKeyboardButton("📤 مشاركة إنجازي", callback_data="menu:share")],
-        [InlineKeyboardButton("🏅 أكثر المسبّحين", callback_data="menu:tasbeeh_leaders")]
+        [InlineKeyboardButton("🏅 أكثر المسبّحين", callback_data="menu:tasbeeh_leaders")],
+        [InlineKeyboardButton("🔔 تذكير الصلاة", callback_data="menu:prayer_reminders"), InlineKeyboardButton("🌿 أسماء الله الحسنى", callback_data="menu:allah_names")],
+        [InlineKeyboardButton("📚 قصص الأنبياء", callback_data="menu:prophets"), InlineKeyboardButton("🏆 تحدي الأسبوع", callback_data="menu:weekly_challenge")],
+        [InlineKeyboardButton("🤲 الدعاء المستجاب", callback_data="menu:duas"), InlineKeyboardButton("💰 زكاة المال", callback_data="menu:zakat")],
+        [InlineKeyboardButton("🖼️ بطاقات الأذكار", callback_data="menu:dhikr_cards"), InlineKeyboardButton("📖 ختمة جماعية", callback_data="menu:khatma")]
     ]
     return InlineKeyboardMarkup(rows)
 
@@ -287,6 +300,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     with db_connect() as conn:
         existed = conn.execute("SELECT 1 FROM users WHERE user_id=?", (user.id,)).fetchone()
     register_user(user)
+    # روابط الانضمام للختمة الجماعية تُعالج قبل شاشة الترحيب.
+    if context.args and context.args[0].startswith("kh_"):
+        await group_khatma.join_start(update, context, context.args[0][3:])
+        return
     context.user_data.clear()
     intro = "\n\n📢 مرحبًا بك! من القائمة تقدر تستخدم القرآن والاستماع والسبحة والأذكار والورد اليومي. كل اختياراتك من الأزرار داخل الرسالة." if not existed else ""
     await update.effective_message.reply_text(home_text() + intro, reply_markup=main_keyboard())
@@ -866,6 +883,28 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data or ""
     user_id = query.from_user.id
 
+    # تمرير الأزرار الجديدة إلى ملفات الميزات المستقلة قبل المعالج القديم.
+    for feature_handler in (prayer_reminders.handle, allah_names.handle, prophets_stories.handle, weekly_challenge.handle, duas.handle, zakat_calculator.handle, dhikr_cards.handle, group_khatma.handle):
+        try:
+            if feature_handler is prayer_reminders.handle:
+                handled = await feature_handler(query, context, data)
+            elif feature_handler is allah_names.handle or feature_handler is prophets_stories.handle or feature_handler is weekly_challenge.handle or feature_handler is duas.handle:
+                handled = await feature_handler(query, data)
+            elif feature_handler is zakat_calculator.handle:
+                handled = await feature_handler(query, data, context)
+            elif feature_handler is dhikr_cards.handle:
+                handled = await feature_handler(query, data, context)
+            elif feature_handler is group_khatma.handle:
+                handled = await feature_handler(query, data, context)
+            else:
+                handled = False
+            if handled:
+                return
+        except Exception as exc:
+            logger.exception("تعذر تنفيذ ميزة إضافية: %s", exc)
+            await edit_screen(query, "تعذر تنفيذ هذا القسم الآن. حاول مرة أخرى.", InlineKeyboardMarkup([[back_button()]]))
+            return
+
     if data.startswith("menu:"):
         section = data.split(":", 1)[1]
         if section == "prayer":
@@ -1095,6 +1134,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     register_user(update.effective_user)
     text = (update.message.text or "").strip()
+    # استقبال مدخلات الحاسبة والبطاقات قبل معالج النصوص العام.
+    if await zakat_calculator.handle_text(update, context):
+        return
+    if await dhikr_cards.handle_text(update, context):
+        return
     input_action = context.user_data.pop("input_action", None)
     if input_action:
         target = context.user_data.pop("input_message", None)
@@ -1162,10 +1206,28 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+async def prayer_reminder_job(context):
+    await prayer_reminders.tick(context.bot)
+
+
+async def allah_name_job(context):
+    await allah_names.tick(context.bot)
+
+
+async def group_khatma_job(context):
+    await group_khatma.completion_job(context.bot)
+
+
 def main():
     if BOT_TOKEN == "ضع_توكن_البوت_هنا" or not BOT_TOKEN.strip():
         raise SystemExit("ضع توكن البوت في المتغير BOT_TOKEN أعلى ملف bot.py")
     init_db()
+    # إنشاء جداول الإضافات فقط، دون المساس بالجداول القديمة.
+    prayer_reminders.init_db()
+    allah_names.init_db()
+    weekly_challenge.init_db()
+    duas.init_db()
+    group_khatma.init_db()
     if not os.path.exists(QUESTIONS_FILE):
         raise SystemExit("ملف questions.json غير موجود بجوار bot.py")
     load_questions()
@@ -1182,6 +1244,9 @@ def main():
     app.add_error_handler(error_handler)
     if app.job_queue:
         app.job_queue.run_repeating(reminder_tick, interval=15, first=5, name="noor-reminders")
+        app.job_queue.run_repeating(prayer_reminder_job, interval=60, first=10, name="prayer-reminder-check")
+        app.job_queue.run_repeating(allah_name_job, interval=300, first=20, name="allah-name-daily")
+        app.job_queue.run_repeating(group_khatma_job, interval=60, first=30, name="group-khatma-completion")
     else:
         logger.warning("التذكيرات تحتاج تثبيت python-telegram-bot[job-queue].")
     logger.info("تم تشغيل نور | NOOR BOT")
